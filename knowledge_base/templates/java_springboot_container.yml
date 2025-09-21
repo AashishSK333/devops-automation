@@ -1,0 +1,273 @@
+# Java Spring Boot Container CI/CD Pipeline Template
+# This template provides a complete CI/CD pipeline for containerized Java Spring Boot applications
+# following organizational security and deployment policies
+
+variables:
+  # ECR Repository Configuration
+  ECR_REPO_NAME: "java-springboot-app"
+  AWS_DEFAULT_REGION: "us-west-2"
+  
+  # EKS Cluster Configuration
+  EKS_CLUSTER_NAME: "production-eks-cluster"
+  
+  # Docker Configuration
+  DOCKER_IMAGE_TAG: "${ECR_REPO_NAME}:${CI_COMMIT_SHA}"
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  
+  # Maven Configuration
+  MAVEN_CLI_OPTS: "--batch-mode --errors --fail-at-end --show-version"
+  MAVEN_OPTS: "-Dmaven.repo.local=$CI_PROJECT_DIR/.m2/repository"
+
+stages:
+  - build
+  - test
+  - security-scan
+  - package
+  - deploy-staging
+  - deploy-production
+
+# Cache Maven dependencies
+cache:
+  paths:
+    - .m2/repository/
+
+# Build Stage - Compile Java Application
+build-app:
+  stage: build
+  image: maven:3.9.5-openjdk-17-slim
+  script:
+    - echo "Compiling Java Spring Boot application"
+    - mvn $MAVEN_CLI_OPTS clean compile
+    - echo "Build completed successfully"
+  artifacts:
+    paths:
+      - target/
+    expire_in: 1 hour
+  only:
+    - main
+    - develop
+    - merge_requests
+
+# Test Stage - Run Unit Tests
+run-tests:
+  stage: test
+  image: maven:3.9.5-openjdk-17-slim
+  script:
+    - echo "Running Spring Boot unit tests"
+    - mvn $MAVEN_CLI_OPTS test
+    - echo "Running integration tests"
+    - mvn $MAVEN_CLI_OPTS verify -DskipUnitTests=true
+  artifacts:
+    reports:
+      junit:
+        - target/surefire-reports/TEST-*.xml
+        - target/failsafe-reports/TEST-*.xml
+    paths:
+      - target/site/jacoco/
+    expire_in: 1 week
+  coverage: '/Total.*?([0-9]{1,3})%/'
+  dependencies:
+    - build-app
+  only:
+    - main
+    - develop
+    - merge_requests
+
+# SonarQube SAST Scanning for Java
+sonarqube-sast:
+  stage: security-scan
+  image: maven:3.9.5-openjdk-17-slim
+  variables:
+    SONAR_USER_HOME: "${CI_PROJECT_DIR}/.sonar"
+    GIT_DEPTH: "0"
+  cache:
+    key: "${CI_JOB_NAME}"
+    paths:
+      - .sonar/cache
+  before_script:
+    - apt-get update && apt-get install -y curl
+    - curl -sSLo sonar-scanner.zip https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-4.8.0.2856-linux.zip
+    - unzip sonar-scanner.zip
+    - export PATH="$PATH:$(pwd)/sonar-scanner-4.8.0.2856-linux/bin"
+  script:
+    - echo "Running SonarQube SAST analysis for Java Spring Boot"
+    - mvn $MAVEN_CLI_OPTS sonar:sonar
+      -Dsonar.projectKey=${CI_PROJECT_NAME}
+      -Dsonar.java.binaries=target/classes
+      -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml
+      -Dsonar.exclusions=**/target/**,**/*.jar
+  dependencies:
+    - run-tests
+  only:
+    - main
+    - develop
+    - merge_requests
+
+# Package Stage - Create JAR and Docker Image
+package-application:
+  stage: package
+  image: docker:24.0.7-dind
+  services:
+    - docker:24.0.7-dind
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: "/certs"
+  before_script:
+    - apk add --no-cache aws-cli maven openjdk17
+    - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com
+  script:
+    - echo "Creating Spring Boot JAR file"
+    - mvn $MAVEN_CLI_OPTS clean package -DskipTests
+    - echo "Building Docker image for Java Spring Boot application"
+    - docker build -t $DOCKER_IMAGE_TAG .
+    - echo "Pushing image to ECR repository"
+    - docker tag $DOCKER_IMAGE_TAG $AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$DOCKER_IMAGE_TAG
+    - docker push $AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$DOCKER_IMAGE_TAG
+  artifacts:
+    paths:
+      - target/*.jar
+    expire_in: 1 week
+  dependencies:
+    - build-app
+    - run-tests
+    - sonarqube-sast
+  only:
+    - main
+    - develop
+    - merge_requests
+
+# Security Scan Stage - Trivy Container Security Scanning
+trivy-security-scan:
+  stage: security-scan
+  image: aquasec/trivy:latest
+  services:
+    - docker:24.0.7-dind
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: "/certs"
+  before_script:
+    - apk add --no-cache aws-cli
+    - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com
+  script:
+    - echo "Running Trivy security scan on Java Spring Boot container image"
+    - docker pull $AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$DOCKER_IMAGE_TAG
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL --format table $AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$DOCKER_IMAGE_TAG
+    - trivy image --exit-code 0 --severity HIGH,CRITICAL --format json --output trivy-report.json $AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$DOCKER_IMAGE_TAG
+    - echo "Scanning for Java-specific vulnerabilities"
+    - trivy fs --exit-code 0 --severity HIGH,CRITICAL --format json --output trivy-fs-report.json .
+  artifacts:
+    reports:
+      container_scanning: trivy-report.json
+    paths:
+      - trivy-report.json
+      - trivy-fs-report.json
+    expire_in: 1 week
+    when: always
+  dependencies:
+    - package-application
+  only:
+    - main
+    - develop
+    - merge_requests
+
+# OWASP Dependency Check for Java
+dependency-check:
+  stage: security-scan
+  image: maven:3.9.5-openjdk-17-slim
+  script:
+    - echo "Running OWASP Dependency Check for Java dependencies"
+    - mvn $MAVEN_CLI_OPTS org.owasp:dependency-check-maven:check
+      -DfailBuildOnCVSS=7
+      -DsuppressUnusedDir=true
+  artifacts:
+    paths:
+      - target/dependency-check-report.html
+    reports:
+      dependency_scanning: target/dependency-check-report.xml
+    expire_in: 1 week
+    when: always
+  dependencies:
+    - build-app
+  only:
+    - main
+    - develop
+    - merge_requests
+
+# Staging Deployment
+deploy-staging:
+  stage: deploy-staging
+  image: alpine/k8s:1.28.2
+  environment:
+    name: staging
+    url: https://staging-java.example.com
+  before_script:
+    - apk add --no-cache aws-cli
+    - aws eks update-kubeconfig --region $AWS_DEFAULT_REGION --name $EKS_CLUSTER_NAME
+  script:
+    - echo "Deploying Java Spring Boot application to EKS staging environment"
+    - kubectl set image deployment/java-springboot-app-staging app=$AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$DOCKER_IMAGE_TAG -n staging
+    - kubectl rollout status deployment/java-springboot-app-staging -n staging --timeout=300s
+    - echo "Verifying staging deployment health"
+    - kubectl get pods -n staging -l app=java-springboot-app-staging
+    - echo "Staging deployment completed successfully"
+  dependencies:
+    - package-application
+    - trivy-security-scan
+    - dependency-check
+  only:
+    - main
+    - develop
+
+# Production Deployment with Manual Approval
+deploy-production:
+  stage: deploy-production
+  image: alpine/k8s:1.28.2
+  environment:
+    name: production
+    url: https://production-java.example.com
+  before_script:
+    - apk add --no-cache aws-cli
+    - aws eks update-kubeconfig --region $AWS_DEFAULT_REGION --name $EKS_CLUSTER_NAME
+  script:
+    - echo "Deploying Java Spring Boot application to EKS production environment"
+    - kubectl set image deployment/java-springboot-app-production app=$AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$DOCKER_IMAGE_TAG -n production
+    - kubectl rollout status deployment/java-springboot-app-production -n production --timeout=300s
+    - echo "Verifying production deployment health"
+    - kubectl get pods -n production -l app=java-springboot-app-production
+    - echo "Running post-deployment health checks"
+    - kubectl exec -n production deployment/java-springboot-app-production -- curl -f http://localhost:8080/actuator/health || echo "Health check endpoint not available"
+    - echo "Production deployment completed successfully"
+  dependencies:
+    - deploy-staging
+  when: manual
+  only:
+    - main
+
+# Performance Testing (Optional)
+performance-test:
+  stage: deploy-staging
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl
+  script:
+    - echo "Running basic performance tests on staging environment"
+    - for i in {1..10}; do curl -f https://staging-java.example.com/actuator/health; done
+    - echo "Performance test completed"
+  dependencies:
+    - deploy-staging
+  when: manual
+  only:
+    - main
+    - develop
+
+# Cleanup old images (optional)
+cleanup-ecr:
+  stage: deploy-production
+  image: alpine/aws-cli:latest
+  script:
+    - echo "Cleaning up old ECR images for Java Spring Boot (keeping last 10)"
+    - aws ecr list-images --repository-name $ECR_REPO_NAME --filter tagStatus=UNTAGGED --query 'imageIds[:-10]' --output json | jq '.[]' | aws ecr batch-delete-image --repository-name $ECR_REPO_NAME --image-ids file:///dev/stdin || true
+  when: manual
+  only:
+    - main
